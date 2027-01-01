@@ -28,6 +28,7 @@ jobs:
           fi
       - run: node kkbox_kma_charts_scrape.js --mode ${{ steps.mode.outputs.mode }}
       - name: Commit and push
+        if: ${{ !cancelled() }}   # 部分榜抓不到時，已抓到的仍要提交
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

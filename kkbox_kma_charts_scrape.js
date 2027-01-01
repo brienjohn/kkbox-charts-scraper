@@ -16,6 +16,9 @@ const TYPES = ["song", "newrelease", "album"];
 const TIMEFRAMES = ["daily", "weekly"];
 const TERRITORY = "tw";
 
+// 每天執行時往回檢查幾天，缺的就補
+const LOOKBACK_DAYS = 3;
+
 // 回溯要抓到多早（含）為止，不用再手動調天數/週數上限
 const BACKFILL_TARGET_DATE = "2026-01-01";
 
@@ -88,10 +91,15 @@ function mapEntry(entry, ctx) {
   };
 }
 
-async function runCombo(timeframe, category, genreName, type, date, outDir) {
-  const ctx = { today: taipeiDateString(0), timeframe, genreName, type, date };
+async function runCombo(timeframe, category, genreName, type, date, outDir, { capturedDate = taipeiDateString(0), exact = false } = {}) {
+  const ctx = { today: capturedDate, timeframe, genreName, type, date };
   const { returnedDate, rows } = await fetchChart(timeframe, category, type, date);
   ctx.returnedDate = returnedDate;
+  // 每日模式只收日期完全相符的榜，避免 KKBOX 換成別期時存成錯的日期
+  if (exact && rows.length && returnedDate !== date) {
+    console.warn(`[warn] ${timeframe}/${genreName}/${type} 要求 ${date}，KKBOX 回了 ${returnedDate}，不存`);
+    return 0;
+  }
   // KKBOX 沒資料時不會回錯誤，而是靜默換成最近的有效期數。
   // 差距太大就印警告，避免以後把回溯目標調更早時，實際上已經超出歷史資料範圍卻沒發現
   if (returnedDate) {
@@ -115,26 +123,43 @@ function comboExists(type, timeframe) {
 }
 
 async function runCurrent(outDir) {
-  // KKBOX「今天」的榜通常還沒算完，查詢用「昨天」比較穩，
-  // captured_date（我們抓取的日期）另外記錄，兩者是不同概念
-  const queryDate = taipeiDateString(1);
+  // KKBOX「今天」的榜通常還沒算完，所以從「昨天」往回查 LOOKBACK_DAYS 天，已有檔案的就跳過。
+  // 為什麼要往回查：排程有時延到台灣午夜後才執行，那時的「昨天」還沒發布，會拿到 0 筆，
+  // 而原本該抓的那天就被跳過（2026-11-29～12-01、12-06～12-14 的缺期就是這樣來的）。
+  // captured_date 固定寫「榜期＋1 天」，也就是準時執行時的抓取日。匯入程式用它當日期，
+  // 一次補好幾天時若都寫今天，不同期會在資料庫互相覆蓋。
+  const today = taipeiDateString(0);
   let total = 0;
-  for (const [category, genreName] of Object.entries(GENRES)) {
-    for (const type of TYPES) {
-      for (const timeframe of TIMEFRAMES) {
-        if (!comboExists(type, timeframe)) continue;
-        try {
-          const n = await runCombo(timeframe, category, genreName, type, queryDate, outDir);
-          console.log(`[${timeframe}/${genreName}/${type}] ${queryDate} -> ${n} 筆`);
-          total += n;
-        } catch (e) {
-          console.warn(`[warn] ${timeframe}/${genreName}/${type}/${queryDate} 失敗：${e.message}`);
+  const missing = [];
+  for (let d = LOOKBACK_DAYS; d >= 1; d--) {
+    const date = addDaysUTC(today, -d);
+    for (const [category, genreName] of Object.entries(GENRES)) {
+      for (const type of TYPES) {
+        for (const timeframe of TIMEFRAMES) {
+          if (!comboExists(type, timeframe)) continue;
+          const fileName = `kkbox_kma_${genreName}_${type}_${timeframe}_${date}.csv`;
+          if (fs.existsSync(path.join(outDir, fileName))) continue;
+          // 週榜只有週四有資料，其他日子不必查
+          if (timeframe === "weekly" && new Date(date + "T00:00:00Z").getUTCDay() !== 4) continue;
+          let n = 0;
+          try {
+            n = await runCombo(timeframe, category, genreName, type, date, outDir, { capturedDate: addDaysUTC(date, 1), exact: true });
+            console.log(`[${timeframe}/${genreName}/${type}] ${date} -> ${n} 筆`);
+            total += n;
+          } catch (e) {
+            console.warn(`[warn] ${timeframe}/${genreName}/${type}/${date} 失敗：${e.message}`);
+          }
+          if (!n && d >= 2) missing.push(`${timeframe}/${genreName}/${type}/${date}`); // 昨天可能還沒發布，前天以前應該要有
+          await new Promise((r) => setTimeout(r, 300));
         }
-        await new Promise((r) => setTimeout(r, 300));
       }
     }
   }
   console.log(`本次總計 ${total} 筆`);
+  if (missing.length) {
+    console.error(`[失敗] 應該已發布卻抓不到：${missing.join("、")}`);
+    process.exitCode = 1; // 讓 workflow 變紅通知；已抓到的檔案照樣提交
+  }
 }
 
 async function runBackfill(outDir, maxTargets) {
